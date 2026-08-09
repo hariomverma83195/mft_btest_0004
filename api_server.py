@@ -45,8 +45,12 @@ app = FastAPI(
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
-# CORS origins from env
-_raw_cors_origins = os.getenv("CORS_ORIGINS", "http://localhost:8000")
+# CORS origins from env. Defaults to "*" (any origin) because the embeddable
+# widget (routers/widget.py) is meant to run on arbitrary third-party fashion
+# e-commerce sites we don't control in advance. Auth is header-based (JWT /
+# X-API-Key), not cookies, so this doesn't expose session cookies cross-site.
+# Set CORS_ORIGINS to a comma-separated allowlist to restrict it instead.
+_raw_cors_origins = os.getenv("CORS_ORIGINS", "*")
 CORS_ORIGINS: List[str] = [o.strip() for o in _raw_cors_origins.split(",") if o.strip()]
 
 app.add_middleware(
