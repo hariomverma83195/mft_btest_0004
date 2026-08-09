@@ -1,0 +1,30 @@
+# Core Dependencies
+torch
+torchvision
+torchaudio
+diffusers
+transformers
+timm
+accelerate
+bitsandbytes
+scipy
+numpy>=1.26.4
+Pillow
+opencv-python-headless
+einops
+
+# API Dependencies
+fastapi
+uvicorn[standard]
+python-multipart
+pydantic[email]>=2.0.0
+slowapi
+celery
+redis
+
+# Authentication & Database
+motor
+python-jose[cryptography]
+passlib[bcrypt]
+python-dotenv
+pyotp
