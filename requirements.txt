@@ -21,6 +21,7 @@ pydantic[email]>=2.0.0
 slowapi
 celery
 redis
+razorpay
 
 # Authentication & Database
 motor
