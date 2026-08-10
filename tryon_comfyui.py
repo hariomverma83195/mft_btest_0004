@@ -35,7 +35,7 @@ DEFAULT_TRYON_PROMPT = (
 # We load qwen_new_wf_api.json directly so the workflow always matches ComfyUI.
 #
 _WORKFLOW_JSON_PATH = os.path.join(
-    os.path.dirname(__file__), "..", "qwen_new_wf_api.json"
+    os.path.dirname(__file__), "qwen_new_wf_api.json"
 )
 
 def _load_workflow() -> dict:
