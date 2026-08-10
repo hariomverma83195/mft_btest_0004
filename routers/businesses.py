@@ -10,9 +10,9 @@ import os
 import secrets
 import hashlib
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Literal, Optional
 
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Query
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel
 from jose import jwt, JWTError
@@ -71,6 +71,28 @@ async def get_current_business(credentials: HTTPAuthorizationCredentials = Depen
     if business.get("status") == "suspended":
         raise HTTPException(status_code=403, detail="This business account has been suspended")
     return business
+
+
+async def record_business_key_usage(business_id: ObjectId, key_id, price_per_call: float):
+    """Increment key/business usage counters and deduct the wallet. Mirrors
+    platform_keys.py's record_platform_key_usage, but wallet-billed instead
+    of just a counter, since businesses pay per generation."""
+    db = get_database()
+    now = datetime.utcnow()
+    await db.business_api_keys.update_one(
+        {"_id": key_id},
+        {
+            "$inc": {
+                "total_calls": 1, "used_this_month": 1, "total_successes": 1,
+                "spent_this_month": price_per_call, "total_spent": price_per_call,
+            },
+            "$set": {"last_used": now},
+        },
+    )
+    await db.businesses.update_one(
+        {"_id": business_id},
+        {"$inc": {"wallet_balance": -price_per_call, "total_wallet_spent": price_per_call}},
+    )
 
 
 def _gen_api_key():
@@ -205,8 +227,10 @@ async def business_login(data: BusinessLoginRequest):
     if business.get("status") == "suspended":
         raise HTTPException(status_code=403, detail="This business account has been suspended")
 
-    token = create_business_token(str(business["_id"]))
-    return {"access_token": token, "token_type": "bearer", "business": _serialize_business(business)}
+    business_id_str = str(business["_id"])
+    token = create_business_token(business_id_str)
+    refresh_token = create_business_refresh_token(business_id_str)
+    return {"access_token": token, "refresh_token": refresh_token, "token_type": "bearer", "business": _serialize_business(business)}
 
 
 # ── Public: setup-password (activation link from the approval email) ───────
@@ -245,8 +269,10 @@ async def setup_password(data: BusinessSetupPasswordRequest):
         },
     )
     updated = await db.businesses.find_one({"_id": business["_id"]})
-    token = create_business_token(str(business["_id"]))
-    return {"access_token": token, "token_type": "bearer", "business": _serialize_business(updated), "api_key": new_key}
+    business_id_str = str(business["_id"])
+    token = create_business_token(business_id_str)
+    refresh_token = create_business_refresh_token(business_id_str)
+    return {"access_token": token, "refresh_token": refresh_token, "token_type": "bearer", "business": _serialize_business(updated), "api_key": new_key}
 
 
 # ── Authenticated business endpoints ────────────────────────────────────────
@@ -278,11 +304,44 @@ async def get_dashboard(business: dict = Depends(get_current_business)):
             "key_prefix": key_doc.get("key_prefix"),
             "wallet_balance": business.get("wallet_balance", 0),
         }
+    business_id_str = str(business["_id"])
+
+    customer_pipeline = [
+        {"$match": {"business_id": business_id_str}},
+        {"$group": {
+            "_id": "$customer_id",
+            "calls": {"$sum": 1},
+            "last_used": {"$max": "$timestamp"},
+        }},
+        {"$sort": {"calls": -1}},
+        {"$limit": 50},
+    ]
+    customer_usage = []
+    async for row in db.usage_logs.aggregate(customer_pipeline):
+        # A log row is only ever written on a successful generation today, so
+        # calls == successes — same simplification the individual-user path
+        # already makes for its own usage counters.
+        customer_usage.append({
+            "customer_id": row["_id"] or "unknown",
+            "customer_email": None,
+            "customer_name": None,
+            "calls": row["calls"],
+            "successes": row["calls"],
+            "last_used": row["last_used"].isoformat() if row.get("last_used") else None,
+        })
+
+    recent_logs = []
+    async for log in db.usage_logs.find({"business_id": business_id_str}).sort("timestamp", -1).limit(20):
+        log["_id"] = str(log["_id"])
+        if log.get("timestamp"):
+            log["timestamp"] = log["timestamp"].isoformat()
+        recent_logs.append(log)
+
     return {
         "business": _serialize_business(business),
         "api_key": api_key_data,
-        "customer_usage": [],
-        "recent_logs": [],
+        "customer_usage": customer_usage,
+        "recent_logs": recent_logs,
     }
 
 
@@ -373,3 +432,242 @@ async def wallet_transactions(business: dict = Depends(get_current_business)):
             t["created_at"] = t["created_at"].isoformat()
         txns.append(t)
     return {"transactions": txns}
+
+
+@router.get("/usage-timeseries")
+async def business_usage_timeseries(
+    granularity: Literal["hour", "day"] = Query("hour"),
+    range: Literal["24h", "7d", "30d"] = Query("24h"),
+    business: dict = Depends(get_current_business),
+):
+    from routers.analytics import _bucketed_series
+    return await _bucketed_series({"business_id": str(business["_id"])}, granularity, range)
+
+
+# ── Password change / forgot / reset ────────────────────────────────────────
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str
+    new_password: str
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: str
+
+
+class ResetPasswordRequest(BaseModel):
+    token: str
+    new_password: str
+
+
+def _send_business_token_email(to_email: str, subject: str, heading: str, body_html: str, link: str):
+    """Shared mock-when-unconfigured SMTP pattern, mirrors
+    business_leads_admin.py's send_business_approval_email."""
+    smtp_server = os.getenv("SMTP_SERVER")
+    smtp_port = os.getenv("SMTP_PORT")
+    smtp_user = os.getenv("SMTP_USER")
+    smtp_password = os.getenv("SMTP_PASSWORD")
+    if smtp_user:
+        smtp_user = smtp_user.strip()
+    if smtp_password:
+        smtp_password = smtp_password.strip()
+    if smtp_server:
+        smtp_server = smtp_server.strip()
+
+    if not all([smtp_server, smtp_port, smtp_user, smtp_password]):
+        print(f"\n[MOCK EMAIL] To: {to_email}")
+        print(f"[MOCK EMAIL] Subject: {subject}")
+        print(f"[MOCK EMAIL] Link: {link}\n")
+        return True
+
+    import smtplib
+    from email.mime.text import MIMEText
+    from email.mime.multipart import MIMEMultipart
+    try:
+        msg = MIMEMultipart()
+        msg["From"] = os.getenv("SMTP_FROM", smtp_user)
+        msg["To"] = to_email
+        msg["Subject"] = subject
+        html = f"""
+        <html><body style="font-family: Arial, sans-serif; padding: 20px;">
+            <h2 style="color: #0099b8;">{heading}</h2>
+            {body_html}
+            <p><a href="{link}">{link}</a></p>
+        </body></html>
+        """
+        msg.attach(MIMEText(html, "html"))
+        server = smtplib.SMTP(smtp_server, int(smtp_port))
+        server.starttls()
+        server.login(smtp_user, smtp_password)
+        server.send_message(msg)
+        server.quit()
+        return True
+    except Exception as e:
+        print(f"Failed to send email: {e}")
+        return False
+
+
+@router.post("/auth/change-password")
+async def change_password(data: ChangePasswordRequest, business: dict = Depends(get_current_business)):
+    if not business.get("hashed_password") or not verify_password(data.current_password, business["hashed_password"]):
+        raise HTTPException(status_code=401, detail="Current password is incorrect")
+    if len(data.new_password) < 8:
+        raise HTTPException(status_code=400, detail="New password must be at least 8 characters")
+    db = get_database()
+    await db.businesses.update_one(
+        {"_id": business["_id"]},
+        {"$set": {"hashed_password": get_password_hash(data.new_password)}},
+    )
+    return {"success": True}
+
+
+@router.post("/auth/forgot-password")
+async def forgot_password(data: ForgotPasswordRequest):
+    db = get_database()
+    business = await db.businesses.find_one({"email": data.email.lower()})
+    # Always return success — don't leak whether the email exists.
+    if business:
+        reset_token = secrets.token_urlsafe(32)
+        await db.businesses.update_one(
+            {"_id": business["_id"]},
+            {"$set": {
+                "reset_token": reset_token,
+                "reset_token_expires": datetime.utcnow() + timedelta(hours=1),
+            }},
+        )
+        frontend_url = os.getenv("FRONTEND_URL", "http://localhost:3000")
+        link = f"{frontend_url}/business/reset-password?token={reset_token}"
+        _send_business_token_email(
+            business["email"], "Reset your MEFIT business password",
+            "Password reset requested",
+            "<p>We received a request to reset your MEFIT business account password. This link expires in 1 hour.</p>",
+            link,
+        )
+    return {"success": True}
+
+
+@router.post("/auth/reset-password")
+async def reset_password(data: ResetPasswordRequest):
+    db = get_database()
+    business = await db.businesses.find_one({"reset_token": data.token})
+    if not business:
+        raise HTTPException(status_code=400, detail="Invalid or expired reset link")
+    if business.get("reset_token_expires") and business["reset_token_expires"] < datetime.utcnow():
+        raise HTTPException(status_code=400, detail="This reset link has expired")
+    if len(data.new_password) < 8:
+        raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
+
+    await db.businesses.update_one(
+        {"_id": business["_id"]},
+        {
+            "$set": {"hashed_password": get_password_hash(data.new_password)},
+            "$unset": {"reset_token": "", "reset_token_expires": ""},
+        },
+    )
+    return {"success": True}
+
+
+# ── Email change ─────────────────────────────────────────────────────────────
+
+class ChangeEmailRequest(BaseModel):
+    new_email: str
+    password: str
+
+
+class ConfirmEmailChangeRequest(BaseModel):
+    token: str
+
+
+@router.post("/change-email")
+async def change_email(data: ChangeEmailRequest, business: dict = Depends(get_current_business)):
+    if not business.get("hashed_password") or not verify_password(data.password, business["hashed_password"]):
+        raise HTTPException(status_code=401, detail="Incorrect password")
+    db = get_database()
+    new_email = data.new_email.lower()
+    existing = await db.businesses.find_one({"email": new_email})
+    if existing:
+        raise HTTPException(status_code=400, detail="An account with this email already exists")
+
+    token = secrets.token_urlsafe(32)
+    await db.businesses.update_one(
+        {"_id": business["_id"]},
+        {"$set": {
+            "pending_email": new_email,
+            "email_change_token": token,
+            "email_change_token_expires": datetime.utcnow() + timedelta(hours=24),
+        }},
+    )
+    frontend_url = os.getenv("FRONTEND_URL", "http://localhost:3000")
+    link = f"{frontend_url}/business/confirm-email-change?token={token}"
+    _send_business_token_email(
+        new_email, "Confirm your new MEFIT email address",
+        "Confirm email change",
+        f"<p>Confirm this address to finish changing the login email for {business.get('business_name', 'your business')}. This link expires in 24 hours.</p>",
+        link,
+    )
+    return {"success": True, "message": "Verification link sent to the new email address"}
+
+
+@router.post("/confirm-email-change")
+async def confirm_email_change(data: ConfirmEmailChangeRequest):
+    db = get_database()
+    business = await db.businesses.find_one({"email_change_token": data.token})
+    if not business:
+        raise HTTPException(status_code=400, detail="Invalid or expired confirmation link")
+    if business.get("email_change_token_expires") and business["email_change_token_expires"] < datetime.utcnow():
+        raise HTTPException(status_code=400, detail="This confirmation link has expired")
+
+    new_email = business.get("pending_email")
+    if not new_email:
+        raise HTTPException(status_code=400, detail="No pending email change found")
+
+    await db.businesses.update_one(
+        {"_id": business["_id"]},
+        {
+            "$set": {"email": new_email},
+            "$unset": {"pending_email": "", "email_change_token": "", "email_change_token_expires": ""},
+        },
+    )
+    return {"success": True}
+
+
+# ── Session refresh ──────────────────────────────────────────────────────────
+
+BUSINESS_REFRESH_TOKEN_EXPIRE_DAYS = 30
+
+
+def create_business_refresh_token(business_id: str) -> str:
+    expire = datetime.utcnow() + timedelta(days=BUSINESS_REFRESH_TOKEN_EXPIRE_DAYS)
+    payload = {"sub": business_id, "type": "business_refresh", "exp": expire}
+    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
+
+
+class BusinessRefreshRequest(BaseModel):
+    refresh_token: str
+
+
+@router.post("/auth/refresh")
+async def refresh_business_token(data: BusinessRefreshRequest):
+    try:
+        payload = jwt.decode(data.refresh_token, SECRET_KEY, algorithms=[ALGORITHM])
+        if payload.get("type") != "business_refresh":
+            raise HTTPException(status_code=401, detail="Invalid refresh token")
+        business_id = payload.get("sub")
+    except JWTError:
+        raise HTTPException(status_code=401, detail="Invalid or expired refresh token")
+
+    db = get_database()
+    try:
+        business = await db.businesses.find_one({"_id": ObjectId(business_id)})
+    except Exception:
+        business = None
+    if not business:
+        raise HTTPException(status_code=401, detail="Business account not found")
+    if business.get("status") == "suspended":
+        raise HTTPException(status_code=403, detail="This business account has been suspended")
+
+    return {
+        "access_token": create_business_token(business_id),
+        "refresh_token": create_business_refresh_token(business_id),
+        "token_type": "bearer",
+    }

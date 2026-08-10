@@ -10,7 +10,7 @@ import traceback
 from functools import partial
 from typing import Optional, List
 
-from fastapi import FastAPI, File, UploadFile, Form, HTTPException, Depends, Request
+from fastapi import FastAPI, File, UploadFile, Form, HTTPException, Depends, Request, Header
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from dotenv import load_dotenv
@@ -120,6 +120,9 @@ app.include_router(businesses.router)
 from routers import business_leads_admin
 app.include_router(business_leads_admin.router)
 
+from routers import analytics
+app.include_router(analytics.router)
+
 
 
 
@@ -173,6 +176,7 @@ async def virtual_tryon(
         description="Text description of the garment (e.g. 'blue denim jacket')",
     ),
     seed: int = Form(default=-1, ge=-1, description="Random seed (-1 for random)"),
+    x_customer_id: Optional[str] = Header(None),
 ):
     """
     Submit a virtual try-on job. Returns a job_id immediately.
@@ -187,11 +191,15 @@ async def virtual_tryon(
     username = current_user.get("username")
     user_plan = current_user.get("plan", "free")
     ip_address = request.client.host
+    is_business_key = current_user.get("auth_method") == "business_key"
 
-    await check_and_increment_quota(
-        db, user_id=user_id, username=username,
-        ip_address=ip_address, plan=user_plan,
-    )
+    if not is_business_key:
+        # Business keys are gated by wallet balance / monthly_limit in the auth
+        # dependency itself, not the per-user daily quota system.
+        await check_and_increment_quota(
+            db, user_id=user_id, username=username,
+            ip_address=ip_address, plan=user_plan,
+        )
 
     # Read & validate images
     human_bytes = await human_image.read()
@@ -246,19 +254,37 @@ async def virtual_tryon(
 
     # Log to MongoDB
     from datetime import datetime
-    await db.usage_logs.insert_one({
+    log_entry = {
         "user_id": user_id,
         "username": username,
         "timestamp": datetime.utcnow(),
         "endpoint": "/api/tryon",
         "garment_description": garment_description,
         "job_id": task.id,
-    })
+        "auth_method": current_user.get("auth_method", "jwt"),
+    }
+    if is_business_key:
+        log_entry["business_id"] = current_user["business_id"]
+        log_entry["customer_id"] = x_customer_id or "unknown"
+        log_entry["price_per_call"] = current_user.get("price_per_call", 0)
+    await db.usage_logs.insert_one(log_entry)
 
     # Track platform API key usage (standalone B2B keys)
     if current_user.get("auth_method") == "platform_key":
         from routers.platform_keys import record_platform_key_usage
         await record_platform_key_usage(current_user["platform_key_id"], success=True)
+
+    # Track business API key usage — deducts wallet balance immediately at
+    # submission time, matching how the per-user daily quota is also
+    # incremented at submission rather than completion.
+    if is_business_key:
+        from bson import ObjectId as _ObjectId
+        from routers.businesses import record_business_key_usage
+        await record_business_key_usage(
+            _ObjectId(current_user["business_id"]),
+            _ObjectId(current_user["business_key_id"]),
+            current_user.get("price_per_call", 0),
+        )
 
     return JSONResponse({
         "job_id": task.id,
@@ -310,6 +336,7 @@ async def virtual_tryon_base64(
         description="Text description of the garment",
     ),
     seed: int = Form(default=-1, ge=-1, description="Random seed (-1 for random)"),
+    x_customer_id: Optional[str] = Header(None),
 ):
     """
     Synchronous try-on endpoint with base64 images.
@@ -323,11 +350,13 @@ async def virtual_tryon_base64(
     username = current_user.get("username")
     user_plan = current_user.get("plan", "free")
     ip_address = request.client.host
+    is_business_key = current_user.get("auth_method") == "business_key"
 
-    await check_and_increment_quota(
-        db, user_id=user_id, username=username,
-        ip_address=ip_address, plan=user_plan,
-    )
+    if not is_business_key:
+        await check_and_increment_quota(
+            db, user_id=user_id, username=username,
+            ip_address=ip_address, plan=user_plan,
+        )
 
     try:
         # Decode images
@@ -380,13 +409,28 @@ async def virtual_tryon_base64(
 
         # Log usage
         from datetime import datetime
-        await db.usage_logs.insert_one({
+        log_entry = {
             "user_id": user_id,
             "username": username,
             "timestamp": datetime.utcnow(),
             "endpoint": "/api/tryon/base64",
             "garment_description": garment_description,
-        })
+            "auth_method": current_user.get("auth_method", "jwt"),
+        }
+        if is_business_key:
+            log_entry["business_id"] = current_user["business_id"]
+            log_entry["customer_id"] = x_customer_id or "unknown"
+            log_entry["price_per_call"] = current_user.get("price_per_call", 0)
+        await db.usage_logs.insert_one(log_entry)
+
+        if is_business_key:
+            from bson import ObjectId as _ObjectId
+            from routers.businesses import record_business_key_usage
+            await record_business_key_usage(
+                _ObjectId(current_user["business_id"]),
+                _ObjectId(current_user["business_key_id"]),
+                current_user.get("price_per_call", 0),
+            )
 
         return TryOnResponse(
             success=True,

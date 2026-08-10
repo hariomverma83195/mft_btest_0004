@@ -206,9 +206,46 @@ async def get_current_user_or_platform_key(
             "platform_key_name": key_doc.get("name", ""),
         }
 
+    # ── Path 3: Business API key (wallet-billed, per-generation) ─────────────
+    if x_api_key and x_api_key.startswith("vton_bk_"):
+        import hashlib as _hashlib
+
+        db = get_database()
+        key_hash = _hashlib.sha256(x_api_key.encode()).hexdigest()
+        key_doc = await db.business_api_keys.find_one({"key_hash": key_hash})
+        if not key_doc or not key_doc.get("is_active", False):
+            raise HTTPException(status_code=401, detail="Invalid or inactive business API key")
+
+        business = await db.businesses.find_one({"_id": key_doc["business_id"]})
+        if not business:
+            raise HTTPException(status_code=401, detail="Invalid business API key")
+        if business.get("status") == "suspended":
+            raise HTTPException(status_code=403, detail="This business account has been suspended")
+
+        monthly_limit = key_doc.get("monthly_limit")
+        if monthly_limit and key_doc.get("used_this_month", 0) >= monthly_limit:
+            raise HTTPException(status_code=429, detail="Monthly generation limit reached for this API key")
+
+        price_per_call = key_doc.get("price_per_call", 0) or 0
+        if price_per_call > 0 and business.get("wallet_balance", 0) < price_per_call:
+            raise HTTPException(status_code=402, detail="Insufficient wallet balance. Please top up to continue.")
+
+        return {
+            "_id": str(business["_id"]),
+            "username": business.get("business_name", "Business"),
+            "email": business.get("email", f"business_{str(business['_id'])}@platform.internal"),
+            "role": "business",
+            "plan": "business",
+            "is_active": True,
+            "auth_method": "business_key",
+            "business_id": str(business["_id"]),
+            "business_key_id": str(key_doc["_id"]),
+            "price_per_call": price_per_call,
+        }
+
     raise HTTPException(
         status_code=401,
-        detail="Authentication required. Provide 'Authorization: Bearer <token>' or 'X-API-Key: vton_pk_xxx' header.",
+        detail="Authentication required. Provide 'Authorization: Bearer <token>' or 'X-API-Key: vton_pk_xxx / vton_bk_xxx' header.",
     )
 
 

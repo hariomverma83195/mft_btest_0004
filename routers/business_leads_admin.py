@@ -126,6 +126,8 @@ class UpdateBusinessAccountRequest(BaseModel):
     price_per_call: Optional[float] = None
     is_active: Optional[bool] = None
     notes: Optional[str] = None
+    email_verified: Optional[bool] = None
+    url_verified: Optional[bool] = None
 
 
 # ── Leads ─────────────────────────────────────────────────────────────────
@@ -226,6 +228,10 @@ async def _serialize_account_with_key(db, doc: dict) -> dict:
     base["monthly_volume"] = doc.get("monthly_volume", "")
     base["wallet_balance"] = doc.get("wallet_balance", 0)
     base["total_wallet_spent"] = doc.get("total_wallet_spent", 0)
+    base["email_verified"] = doc.get("email_verified", False)
+    base["url_verified"] = doc.get("url_verified", False)
+    base["email_verified_at"] = doc["email_verified_at"].isoformat() if doc.get("email_verified_at") else None
+    base["url_verified_at"] = doc["url_verified_at"].isoformat() if doc.get("url_verified_at") else None
     key_doc = await db.business_api_keys.find_one({"business_id": doc["_id"]})
     base["api_key"] = None
     if key_doc:
@@ -287,8 +293,23 @@ async def update_account(business_id: str, data: UpdateBusinessAccountRequest, c
     payload = data.model_dump(exclude_unset=True)
 
     business_fields = {k: v for k, v in payload.items() if k not in ("price_per_call", "is_active", "notes") and v is not None}
-    if business_fields:
-        await db.businesses.update_one({"_id": oid}, {"$set": business_fields})
+    unset_fields = {}
+    verifier = str(current_user.get("_id", current_user.get("username", "admin")))
+    for field in ("email_verified", "url_verified"):
+        if field in payload:
+            if payload[field] is True:
+                business_fields[f"{field}_by"] = verifier
+                business_fields[f"{field}_at"] = datetime.utcnow()
+            else:
+                unset_fields[f"{field}_by"] = ""
+                unset_fields[f"{field}_at"] = ""
+    if business_fields or unset_fields:
+        update_ops = {}
+        if business_fields:
+            update_ops["$set"] = business_fields
+        if unset_fields:
+            update_ops["$unset"] = unset_fields
+        await db.businesses.update_one({"_id": oid}, update_ops)
 
     key_fields = {}
     if "price_per_call" in payload and payload["price_per_call"] is not None:
