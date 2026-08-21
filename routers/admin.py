@@ -121,11 +121,15 @@ async def get_admin_stats(current_user: dict = Depends(require_staff)):
     month_requests = await db.usage_logs.count_documents({
         "timestamp": {"$gte": month_start}
     })
+    all_time_requests = await db.usage_logs.count_documents({})
 
     # Response
     return {
         "total_users": total_users,
         "total_usage_today": today_requests,
+        "total_usage_week": week_requests,
+        "total_usage_month": month_requests,
+        "total_usage_all_time": all_time_requests,
         "users": {
             "total": total_users,
             "active": active_users,
@@ -209,7 +213,8 @@ async def list_users(
             "is_active": user.get("is_active", True),
             "created_at": user.get("created_at"),
             "role": user.get("role", "user"),
-            "api_key_active": user.get("api_key_active", False)
+            "api_key_active": user.get("api_key_active", False),
+            "daily_limit": user.get("daily_limit")
         })
     
     return {
@@ -268,6 +273,9 @@ async def get_user_details(
         "quota_reset_date": user.get("quota_reset_date"),
         "is_active": user.get("is_active", True),
         "created_at": user.get("created_at"),
+        "daily_limit": user.get("daily_limit"),
+        "api_key_requested": user.get("api_key_requested", False),
+        "plan_history": user.get("plan_history", []),
         "total_requests": total_requests,
         "today_requests": today_requests,
         "recent_activity": [
@@ -317,33 +325,51 @@ async def update_user_data(
 
     # Build update
     update_fields = {}
-    
+    push_fields = {}
+
     if "plan" in update_data:
         # Validate plan
         if update_data["plan"] not in ["free", "pro", "enterprise"]:
              raise HTTPException(status_code=400, detail="Invalid plan")
         update_fields["plan"] = update_data["plan"]
-    
+
+        old_plan = target_user.get("plan", "free")
+        if update_data["plan"] != old_plan:
+            push_fields["plan_history"] = {
+                "from_plan": old_plan,
+                "to_plan": update_data["plan"],
+                "changed_at": datetime.utcnow(),
+                "changed_by": current_user.get("username", "admin"),
+            }
+
     if "quota_used_today" in update_data:
         update_fields["quota_used_today"] = update_data["quota_used_today"]
-    
+
+    if "daily_limit" in update_data:
+        # Allow clearing the override by passing null
+        update_fields["daily_limit"] = update_data["daily_limit"]
+
     if "is_active" in update_data:
         update_fields["is_active"] = update_data["is_active"]
-        
+
     # Role updates (Only superadmin/admin can change roles)
     if "role" in update_data and updater_role in ['superadmin', 'admin']:
         # Prevent self-demotion lockout if needed, but let's allow flexibility
         update_fields["role"] = update_data["role"]
-    
+
     if not update_fields:
         return {"message": "No fields to update"}
-    
+
     # Update user
+    update_op = {"$set": update_fields}
+    if push_fields:
+        update_op["$push"] = push_fields
+
     await db.users.update_one(
         {"_id": oid},
-        {"$set": update_fields}
+        update_op
     )
-    
+
     return {
         "success": True,
         "message": "User updated successfully",

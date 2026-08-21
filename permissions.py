@@ -44,6 +44,7 @@ AVAILABLE_PERMISSIONS = {
 # Default permissions for system roles (cannot be edited)
 SYSTEM_ROLE_PERMISSIONS = {
     "superadmin": list(AVAILABLE_PERMISSIONS.keys()),  # All permissions
+    "admin": list(AVAILABLE_PERMISSIONS.keys()),  # Same as superadmin — require_staff already treats them equally
     "manager": [
         "users:view_clients",
         "users:create",

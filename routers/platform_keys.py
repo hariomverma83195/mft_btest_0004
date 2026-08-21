@@ -37,12 +37,14 @@ class CreateKeyRequest(BaseModel):
     name: str                        # e.g. "Zara India Website"
     website_url: Optional[str] = ""  # optional reference
     monthly_limit: int = 1000        # max generations per month
+    price_per_call: float = 0.0      # optional per-generation billing rate
     notes: Optional[str] = ""
 
 
 class UpdateKeyRequest(BaseModel):
     name: Optional[str] = None
     monthly_limit: Optional[int] = None
+    price_per_call: Optional[float] = None
     notes: Optional[str] = None
     is_active: Optional[bool] = None
 
@@ -66,6 +68,7 @@ async def create_platform_key(
         "notes": body.notes or "",
         "key_hash": key_hash,
         "monthly_limit": body.monthly_limit,
+        "price_per_call": body.price_per_call or 0.0,
         "used_this_month": 0,
         "usage_month": datetime.utcnow().strftime("%Y-%m"),
         "total_calls": 0,
@@ -207,14 +210,45 @@ async def get_key_usage(key_id: str, current_user: dict = Depends(require_staff)
     for l in logs:
         l.pop("_id", None)
 
+    price_per_call = key.get("price_per_call", 0) or 0
+    total_calls = key.get("total_calls", 0)
+    used_this_month = key.get("used_this_month", 0)
+
+    # Per-customer usage, aggregated from usage_logs the same way
+    # routers/businesses.py's dashboard does for business keys.
+    customer_pipeline = [
+        {"$match": {"platform_key_id": key_id}},
+        {"$group": {
+            "_id": "$customer_id",
+            "calls": {"$sum": 1},
+            "last_used": {"$max": "$timestamp"},
+        }},
+        {"$sort": {"calls": -1}},
+        {"$limit": 50},
+    ]
+    customer_usage = []
+    async for row in db.usage_logs.aggregate(customer_pipeline):
+        customer_usage.append({
+            "customer_id": row["_id"] or "unknown",
+            "customer_email": None,
+            "customer_name": None,
+            "calls": row["calls"],
+            "successes": row["calls"],
+            "last_used": row["last_used"].isoformat() if row.get("last_used") else None,
+        })
+
     return {
         "id": key_id,
         "name": key.get("name"),
-        "total_calls": key.get("total_calls", 0),
+        "total_calls": total_calls,
         "total_successes": key.get("total_successes", 0),
-        "used_this_month": key.get("used_this_month", 0),
+        "used_this_month": used_this_month,
         "monthly_limit": key.get("monthly_limit", 0),
+        "price_per_call": price_per_call,
+        "spent_this_month": used_this_month * price_per_call,
+        "total_spent": total_calls * price_per_call,
         "last_used": key.get("last_used"),
+        "customer_usage": customer_usage,
         "recent_logs": logs,
     }
 

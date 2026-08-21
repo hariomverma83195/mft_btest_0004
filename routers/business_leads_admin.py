@@ -27,6 +27,7 @@ def _serialize_lead(doc: dict) -> dict:
         "email": doc.get("email", ""),
         "phone": doc.get("phone"),
         "website": doc.get("website"),
+        "app_url": doc.get("app_url"),
         "business_type": doc.get("business_type", ""),
         "monthly_volume": doc.get("monthly_volume", ""),
         "use_case": doc.get("use_case", ""),
@@ -106,6 +107,7 @@ class CreateBusinessAccountRequest(BaseModel):
     password: str
     phone: Optional[str] = ""
     website: Optional[str] = ""
+    app_url: Optional[str] = ""
     business_type: Optional[str] = ""
     monthly_volume: Optional[str] = ""
     wallet_balance: Optional[float] = 0.0
@@ -119,6 +121,7 @@ class UpdateBusinessAccountRequest(BaseModel):
     email: Optional[str] = None
     phone: Optional[str] = None
     website: Optional[str] = None
+    app_url: Optional[str] = None
     business_type: Optional[str] = None
     monthly_volume: Optional[str] = None
     status: Optional[str] = None
@@ -172,6 +175,7 @@ async def approve_lead(lead_id: str, data: ApproveLeadRequest, current_user: dic
         "email": lead["email"].lower(),
         "phone": lead.get("phone", ""),
         "website": lead.get("website", ""),
+        "app_url": lead.get("app_url", ""),
         "business_type": lead.get("business_type", ""),
         "monthly_volume": lead.get("monthly_volume", ""),
         "hashed_password": None,
@@ -242,7 +246,10 @@ async def _serialize_account_with_key(db, doc: dict) -> dict:
             "website_url": key_doc.get("website_url"),
             "price_per_call": key_doc.get("price_per_call", 0),
             "total_calls": key_doc.get("total_calls", 0),
+            "total_successes": key_doc.get("total_successes", 0),
             "used_this_month": key_doc.get("used_this_month", 0),
+            "monthly_limit": key_doc.get("monthly_limit"),
+            "last_used": key_doc["last_used"].isoformat() if key_doc.get("last_used") else None,
             "is_active": key_doc.get("is_active", True),
             "notes": key_doc.get("notes", ""),
         }
@@ -271,6 +278,7 @@ async def create_account(data: CreateBusinessAccountRequest, current_user: dict 
         "hashed_password": get_password_hash(data.password),
         "phone": data.phone or "",
         "website": data.website or "",
+        "app_url": data.app_url or "",
         "business_type": data.business_type or "",
         "monthly_volume": data.monthly_volume or "",
         "status": "active",

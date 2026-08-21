@@ -280,8 +280,23 @@ async def get_usage_stats(request: Request, current_user: dict = Depends(get_cur
 async def logout(current_user: dict = Depends(get_current_user)):
     """
     Logout (client should delete tokens)
-    
+
     Note: JWT tokens are stateless, so logout is handled client-side.
     This endpoint is provided for consistency.
     """
     return {"message": "Successfully logged out. Please delete your tokens."}
+
+
+@router.post("/request-api-key")
+async def request_api_key(current_user: dict = Depends(get_current_user)):
+    """
+    Flag that the current user has requested an API key. Staff see this flag
+    on the user's admin profile and can generate one via the existing
+    /api/keys/generate/{user_id} flow.
+    """
+    db = get_database()
+    await db.users.update_one(
+        {"_id": current_user["_id"]},
+        {"$set": {"api_key_requested": True}}
+    )
+    return {"message": "API key request received. Our team will follow up shortly."}

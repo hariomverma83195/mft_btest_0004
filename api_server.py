@@ -123,6 +123,15 @@ app.include_router(business_leads_admin.router)
 from routers import analytics
 app.include_router(analytics.router)
 
+from routers import subscriptions
+app.include_router(subscriptions.router)
+
+from routers import feedback
+app.include_router(feedback.router)
+
+from routers import pricing
+app.include_router(pricing.router)
+
 
 
 
@@ -267,6 +276,9 @@ async def virtual_tryon(
         log_entry["business_id"] = current_user["business_id"]
         log_entry["customer_id"] = x_customer_id or "unknown"
         log_entry["price_per_call"] = current_user.get("price_per_call", 0)
+    elif current_user.get("auth_method") == "platform_key":
+        log_entry["platform_key_id"] = current_user["platform_key_id"]
+        log_entry["customer_id"] = x_customer_id or "unknown"
     await db.usage_logs.insert_one(log_entry)
 
     # Track platform API key usage (standalone B2B keys)
@@ -421,6 +433,9 @@ async def virtual_tryon_base64(
             log_entry["business_id"] = current_user["business_id"]
             log_entry["customer_id"] = x_customer_id or "unknown"
             log_entry["price_per_call"] = current_user.get("price_per_call", 0)
+        elif current_user.get("auth_method") == "platform_key":
+            log_entry["platform_key_id"] = current_user["platform_key_id"]
+            log_entry["customer_id"] = x_customer_id or "unknown"
         await db.usage_logs.insert_one(log_entry)
 
         if is_business_key:

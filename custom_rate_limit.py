@@ -35,15 +35,15 @@ async def check_and_increment_quota(
     today = datetime.utcnow().date()
     today_str = today.isoformat()
     
-    # Get limits
-    user_limit = PLAN_LIMITS.get(plan, PLAN_LIMITS['free'])
-    
     # ===== CHECK USER QUOTA =====
     user = await db.users.find_one({"_id": user_id})
-    
+
     # Admin user (hardcoded, not in DB) — skip quota checks
     if user is None:
         return 0, 0
+
+    # Get limits — an admin-set per-user override takes precedence over the plan default
+    user_limit = user.get("daily_limit") or PLAN_LIMITS.get(plan, PLAN_LIMITS['free'])
 
     # Reset if new day
     last_reset = user.get('quota_reset_date')
@@ -125,10 +125,10 @@ async def get_quota_status(db, user_id, ip_address: str, plan: str = "free"):
     Used for profile page display.
     """
     today = datetime.utcnow().date().isoformat()
-    user_limit = PLAN_LIMITS.get(plan, PLAN_LIMITS['free'])
-    
+
     # Get user quota
     user = await db.users.find_one({"_id": user_id})
+    user_limit = (user.get("daily_limit") if user else None) or PLAN_LIMITS.get(plan, PLAN_LIMITS['free'])
     if not user or user.get('quota_reset_date') != today:
         user_quota = 0
     else:

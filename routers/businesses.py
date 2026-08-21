@@ -35,6 +35,7 @@ def _serialize_business(doc: dict) -> dict:
         "contact_name": doc.get("contact_name", ""),
         "email": doc.get("email", ""),
         "website": doc.get("website"),
+        "app_url": doc.get("app_url"),
         "business_type": doc.get("business_type"),
         "status": doc.get("status", "pending"),
         "plan": doc.get("plan", "business"),
@@ -141,6 +142,7 @@ class BusinessRegistration(BaseModel):
     email: str
     phone: Optional[str] = ""
     website: Optional[str] = ""
+    app_url: Optional[str] = ""
     business_type: str
     monthly_volume: str
     use_case: str
@@ -442,6 +444,81 @@ async def business_usage_timeseries(
 ):
     from routers.analytics import _bucketed_series
     return await _bucketed_series({"business_id": str(business["_id"])}, granularity, range)
+
+
+# ── Business Pricing & Volume Tiers ─────────────────────────────────────────
+
+class BusinessPricingUpgradeRequest(BaseModel):
+    desired_volume: str
+    desired_tier: Optional[str] = ""
+    use_case: Optional[str] = ""
+    notes: Optional[str] = ""
+
+
+@router.get("/pricing")
+async def get_business_account_pricing(business: dict = Depends(get_current_business)):
+    from routers.pricing import BUSINESS_TIERS, WALLET_BONUS_TIERS
+    db = get_database()
+    key_doc = await db.business_api_keys.find_one({"business_id": business["_id"]})
+    current_rate = key_doc.get("price_per_call", 5.0) if key_doc else 5.0
+    used_month = key_doc.get("used_this_month", 0) if key_doc else 0
+    total_calls = key_doc.get("total_calls", 0) if key_doc else 0
+    wallet_balance = business.get("wallet_balance", 0)
+
+    # Determine current tier based on current rate or volume
+    current_tier_id = "starter_payg"
+    if current_rate <= 1.75:
+        current_tier_id = "enterprise"
+    elif current_rate <= 2.50:
+        current_tier_id = "scale"
+    elif current_rate <= 3.50:
+        current_tier_id = "growth"
+
+    return {
+        "business_id": str(business["_id"]),
+        "business_name": business.get("business_name", ""),
+        "currency": "INR",
+        "currency_symbol": "₹",
+        "current_rate_per_call": current_rate,
+        "current_tier_id": current_tier_id,
+        "used_this_month": used_month,
+        "total_calls": total_calls,
+        "wallet_balance": wallet_balance,
+        "tiers": BUSINESS_TIERS,
+        "wallet_bonuses": WALLET_BONUS_TIERS,
+        "estimated_spent_this_month": used_month * current_rate,
+    }
+
+
+@router.post("/pricing/request-upgrade")
+async def request_business_pricing_upgrade(
+    data: BusinessPricingUpgradeRequest,
+    business: dict = Depends(get_current_business)
+):
+    db = get_database()
+    now = datetime.utcnow()
+    lead_doc = {
+        "business_id": str(business["_id"]),
+        "business_name": business.get("business_name", ""),
+        "contact_name": business.get("contact_name", ""),
+        "email": business.get("email", ""),
+        "phone": business.get("phone", ""),
+        "website": business.get("website", ""),
+        "desired_volume": data.desired_volume,
+        "desired_tier": data.desired_tier,
+        "use_case": data.use_case,
+        "notes": data.notes,
+        "type": "tier_upgrade_request",
+        "status": "new",
+        "created_at": now,
+        "updated_at": now,
+    }
+    result = await db.business_leads.insert_one(lead_doc)
+    return {
+        "success": True,
+        "id": str(result.inserted_id),
+        "message": "Upgrade request submitted successfully. Our team will review your volume and update your account rate.",
+    }
 
 
 # ── Password change / forgot / reset ────────────────────────────────────────
